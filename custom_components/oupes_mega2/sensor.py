@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -182,20 +183,14 @@ class OupesEnergySensor(CoordinatorEntity, SensorEntity, RestoreEntity):
             except ValueError:
                 val = 0.0
             # Sanity check: discard obviously corrupted values
-            if val < 0 or val > _MAX_ENERGY_KWH:
+            if not math.isfinite(val) or not 0 <= val <= _MAX_ENERGY_KWH:
                 _LOGGER.warning(
-                    "OUPES: discarding corrupted energy restore for %s: %s",
-                    self.entity_description.key, val,
+                    "OUPES: discarding corrupted energy restore for %s",
+                    self.entity_description.key,
                 )
-                val = 0.0
-            key = self.entity_description.key
-            if key == "energy_solar_kwh":
-                self.coordinator._energy_solar_kwh = val
-            elif key == "energy_ac_in_kwh":
-                self.coordinator._energy_ac_in_kwh = val
-            elif key == "energy_ac_out_kwh":
-                self.coordinator._energy_ac_out_kwh = val
+                return
+            self.coordinator.restore_energy(self.entity_description.key, val)
 
     @property
     def native_value(self):
-        return self.coordinator.data.get(self.entity_description.key)
+        return self.coordinator.energy_value(self.entity_description.key)

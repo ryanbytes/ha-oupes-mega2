@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 import time
 import logging
@@ -14,7 +15,12 @@ _LOGGER = logging.getLogger(__name__)
 
 POLL_INTERVAL = timedelta(seconds=3)
 THRESHOLD = 3        # watts — below this is noise
-MAX_CONSECUTIVE_FAILURES = 4  # return stale data for up to this many failures
+REQUIRED_ATTRS = frozenset({1, 5, 21, 22, 23})
+ENERGY_COUNTERS = {
+    "energy_solar_kwh": "_energy_solar_kwh",
+    "energy_ac_in_kwh": "_energy_ac_in_kwh",
+    "energy_ac_out_kwh": "_energy_ac_out_kwh",
+}
 
 ATTR_GROUPS = [
     [1, 3, 4, 30, 32, 51, 105],
@@ -22,21 +28,47 @@ ATTR_GROUPS = [
 ]
 
 
-def _parse_lines(raw: bytes) -> dict[int, float | int]:
-    """Parse newline-delimited JSON responses into a merged attr dict."""
+class DeviceAuthenticationError(ConnectionError):
+    """The device explicitly rejected the subscription."""
+
+
+def _parse_lines(raw: bytes, *, subscription: bool = False) -> dict[int, float | int]:
+    """Decode complete JSON lines, ignoring unrelated or malformed data."""
     data: dict[int, float | int] = {}
-    for line in raw.split(b"\n"):
-        line = line.strip()
-        if not line:
-            continue
+    for line in raw.splitlines():
         try:
-            parsed = json.loads(line)
-            d = parsed.get("msg", {}).get("data", {})
-            if d:
-                data.update({int(k): v for k, v in d.items()})
-        except Exception:
-            pass
+            message = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(message, dict):
+            continue
+        result = message.get("res")
+        if result not in (None, 0):
+            if subscription:
+                raise DeviceAuthenticationError("OUPES rejected the subscription")
+            continue
+        msg = message.get("msg")
+        attrs = msg.get("data") if isinstance(msg, dict) else None
+        if not isinstance(attrs, dict):
+            continue
+        for key, value in attrs.items():
+            if type(value) not in (int, float):
+                continue
+            if isinstance(value, float) and not math.isfinite(value):
+                continue
+            try:
+                data[int(key)] = value
+            except ValueError:
+                continue
     return data
+
+
+def _missing_attrs(data: dict[int, float | int]) -> set[int]:
+    missing = REQUIRED_ATTRS.difference(data)
+    status = data.get(1)
+    if status is not None and (status < 0 or status != int(status)):
+        return missing | {1}
+    return missing
 
 
 class _DeviceConnection:
@@ -48,12 +80,14 @@ class _DeviceConnection:
         self._device_id = device_id
         self._device_key = device_key
         self._sock: socket.socket | None = None
+        self._buffer = b""
 
     def close(self) -> None:
+        self._buffer = b""
         if self._sock is not None:
             try:
                 self._sock.close()
-            except Exception:
+            except OSError:
                 pass
             self._sock = None
 
@@ -61,20 +95,35 @@ class _DeviceConnection:
         """Open TCP socket and subscribe."""
         self.close()
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(8)
-        s.connect((self._host, self._port))
-        subscribe = (
-            f"cmd=subscribe&topic=device_{self._device_id}"
-            f"&from=control&device_id={self._device_id}"
-            f"&device_key={self._device_key}\r\n"
-        )
-        s.sendall(subscribe.encode())
-        # Wait for and consume the subscribe ACK (which may contain data)
-        s.settimeout(3)
         try:
-            s.recv(8192)
-        except Exception:
-            pass
+            s.settimeout(8)
+            s.connect((self._host, self._port))
+            subscribe = (
+                f"cmd=subscribe&topic=device_{self._device_id}"
+                f"&from=control&device_id={self._device_id}"
+                f"&device_key={self._device_key}\r\n"
+            )
+            s.sendall(subscribe.encode())
+            deadline = time.monotonic() + 3.0
+            ack = b""
+            while b"\n" not in ack and (remaining := deadline - time.monotonic()) > 0:
+                s.settimeout(remaining)
+                try:
+                    chunk = s.recv(8192)
+                except TimeoutError:
+                    # Some firmware does not send an acknowledgement.
+                    break
+                if not chunk:
+                    raise ConnectionError("Connection closed during subscription")
+                ack += chunk
+                if len(ack) > 65536:
+                    raise ValueError("OUPES subscription acknowledgement is too large")
+            i = ack.rfind(b"\n") + 1
+            _parse_lines(ack[:i], subscription=True)
+            self._buffer = ack[i:]
+        except (OSError, ValueError):
+            s.close()
+            raise
         self._sock = s
 
     def query(self) -> dict[int, float | int]:
@@ -89,7 +138,10 @@ class _DeviceConnection:
             data = self._query_on_socket()
             _LOGGER.debug("OUPES: query OK, %d attrs", len(data))
             return data
-        except Exception as err:
+        except DeviceAuthenticationError:
+            self.close()
+            raise
+        except (OSError, ValueError) as err:
             # Connection went stale — reconnect once and retry
             _LOGGER.warning("OUPES socket stale (%s), reconnecting", err)
             try:
@@ -97,7 +149,7 @@ class _DeviceConnection:
                 data = self._query_on_socket()
                 _LOGGER.debug("OUPES: reconnect+query OK, %d attrs", len(data))
                 return data
-            except Exception:
+            except (OSError, ValueError):
                 self.close()
                 raise
 
@@ -113,41 +165,43 @@ class _DeviceConnection:
             s.sendall(msg.encode())
             time.sleep(0.05)
 
-        # Read with generous timeout — WiFi latency can spike to 200ms+
-        raw = b""
-        s.settimeout(1.0)
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        data: dict[int, float | int] = {}
+        deadline = time.monotonic() + 3.0
+        while (remaining := deadline - time.monotonic()) > 0:
+            s.settimeout(min(0.2 if not _missing_attrs(data) else 1.0, remaining))
             try:
                 chunk = s.recv(8192)
-                if not chunk:
-                    raise ConnectionError("Connection closed by device")
-                raw += chunk
-            except socket.timeout:
-                # No more data within timeout — check if we have enough
-                if raw:
+            except TimeoutError:
+                if not _missing_attrs(data) and not self._buffer:
                     break
-            except Exception:
-                raise
+                continue
+            if not chunk:
+                raise ConnectionError("Connection closed by device")
+            self._buffer += chunk
+            if len(self._buffer) > 65536:
+                raise ValueError("OUPES response exceeds the buffer limit")
+            end = self._buffer.rfind(b"\n") + 1
+            if end:
+                data.update(_parse_lines(self._buffer[:end]))
+                self._buffer = self._buffer[end:]
 
-        data = _parse_lines(raw)
-        if not data:
-            raise ValueError("No attr data in response")
+        if missing := _missing_attrs(data):
+            raise ValueError(f"OUPES response missing required attributes: {sorted(missing)}")
         return data
 
 
 def _derive(raw: dict) -> dict:
     """Build the final sensor dict from raw attr data."""
-    solar_w = round((raw.get(23) or 0), 1)
-    total_in_w = round((raw.get(21) or 0), 1)
-    ac_in_w = round((raw.get(22) or 0), 1)
-    ac_out_w = round((raw.get(5) or 0), 1)
+    solar_w = round(raw[23], 1)
+    total_in_w = round(raw[21], 1)
+    ac_in_w = round(raw[22], 1)
+    ac_out_w = round(raw[5], 1)
     battery_pct = raw.get(3)
     # The Cleanergy app maps attr 32 to tempFV, stored as tenths of a degree F.
     temp_f_raw = raw.get(32)
     temp_c = None if temp_f_raw is None else round(((temp_f_raw * 0.1) - 32) / 1.8, 1)
     time_remaining = raw.get(30)
-    switch_value = int(raw.get(1) or 0)
+    switch_value = int(raw[1])
     ac_output_on = bool(switch_value & 0b0001)
     dc_output_on = bool(switch_value & 0b0110)
 
@@ -197,8 +251,6 @@ class OupesMega2Coordinator(DataUpdateCoordinator):
         self.device_key = device_key
 
         self._conn = _DeviceConnection(host, port, device_id, device_key)
-        self._consecutive_failures: int = 0
-        self._last_good_data: dict | None = None
 
         # Cumulative energy accumulators (kWh), restored by energy sensor on startup
         self._energy_solar_kwh: float = 0.0
@@ -208,22 +260,28 @@ class OupesMega2Coordinator(DataUpdateCoordinator):
 
         super().__init__(hass, _LOGGER, name="OUPES Mega 2", update_interval=POLL_INTERVAL)
 
-    def restore_energy(self, solar: float, ac_in: float, ac_out: float) -> None:
-        """Called by energy sensors at startup to restore persisted kWh totals."""
-        self._energy_solar_kwh = solar
-        self._energy_ac_in_kwh = ac_in
-        self._energy_ac_out_kwh = ac_out
+    def close(self) -> None:
+        """Release the persistent device connection."""
+        self._conn.close()
+
+    def restore_energy(self, key: str, value: float) -> None:
+        """Restore one counter independently of the first polling snapshot."""
+        if math.isfinite(value) and value >= 0:
+            setattr(self, ENERGY_COUNTERS[key], value)
+
+    def energy_value(self, key: str) -> float:
+        return round(getattr(self, ENERGY_COUNTERS[key]), 4)
 
     def _accumulate_energy(self, data: dict) -> None:
         """Integrate W readings into kWh accumulators using elapsed time."""
         now = time.monotonic()
         if self._last_update_time is not None:
             elapsed_h = (now - self._last_update_time) / 3600.0
-            # Cap at 2x poll interval to avoid huge jumps after outages
-            elapsed_h = min(elapsed_h, POLL_INTERVAL.total_seconds() * 2 / 3600.0)
-            self._energy_solar_kwh += data["solar_power_w"] * elapsed_h / 1000.0
-            self._energy_ac_in_kwh += data["ac_input_power_w"] * elapsed_h / 1000.0
-            self._energy_ac_out_kwh += data["ac_output_power_w"] * elapsed_h / 1000.0
+            # Do not estimate energy across a long pause with no measurements.
+            if elapsed_h <= POLL_INTERVAL.total_seconds() * 2 / 3600.0:
+                self._energy_solar_kwh += max(data["solar_power_w"], 0) * elapsed_h / 1000.0
+                self._energy_ac_in_kwh += max(data["ac_input_power_w"], 0) * elapsed_h / 1000.0
+                self._energy_ac_out_kwh += max(data["ac_output_power_w"], 0) * elapsed_h / 1000.0
         self._last_update_time = now
 
     def _do_query(self) -> dict[int, float | int]:
@@ -231,30 +289,13 @@ class OupesMega2Coordinator(DataUpdateCoordinator):
         return self._conn.query()
 
     async def _async_update_data(self) -> dict:
-        _LOGGER.debug("OUPES: _async_update_data called")
         try:
             raw = await self.hass.async_add_executor_job(self._do_query)
-        except Exception as err:
-            self._consecutive_failures += 1
-            _LOGGER.warning(
-                "OUPES poll failed (%s/%s): %s",
-                self._consecutive_failures, MAX_CONSECUTIVE_FAILURES, err,
-            )
-            if self._consecutive_failures <= MAX_CONSECUTIVE_FAILURES and self._last_good_data is not None:
-                _LOGGER.debug("OUPES: returning stale data")
-                return self._last_good_data
-            raise UpdateFailed(
-                f"Cannot reach OUPES device ({self._consecutive_failures} consecutive failures): {err}"
-            ) from err
-
-        self._consecutive_failures = 0
-        data = _derive(raw)
+            if missing := _missing_attrs(raw):
+                raise ValueError(f"OUPES response missing required attributes: {sorted(missing)}")
+            data = _derive(raw)
+        except (OSError, ValueError) as err:
+            self._last_update_time = None
+            raise UpdateFailed(f"Cannot get a complete OUPES reading: {err}") from err
         self._accumulate_energy(data)
-
-        data["energy_solar_kwh"] = round(self._energy_solar_kwh, 4)
-        data["energy_ac_in_kwh"] = round(self._energy_ac_in_kwh, 4)
-        data["energy_ac_out_kwh"] = round(self._energy_ac_out_kwh, 4)
-
-        self._last_good_data = data
-        _LOGGER.debug("OUPES: update complete, battery=%s%%", data.get("battery_pct"))
         return data

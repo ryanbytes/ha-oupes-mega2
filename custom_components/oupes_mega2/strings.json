@@ -13,7 +13,9 @@
       }
     },
     "error": {
-      "cannot_connect": "Cannot connect to device. Check IP/port and ensure the OUPES app is closed."
+      "cannot_connect": "Cannot connect to device. Check IP/port and ensure the OUPES app is closed.",
+      "invalid_auth": "The power station rejected the device ID or key.",
+      "invalid_response": "The power station returned an incomplete reading. Close the OUPES app and try again."
     },
     "abort": {
       "already_configured": "Device is already configured."

@@ -6,7 +6,7 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant
 
-from .coordinator import _DeviceConnection
+from .coordinator import DeviceAuthenticationError, _DeviceConnection
 from .const import DOMAIN, CONF_DEVICE_ID, CONF_DEVICE_KEY, DEFAULT_PORT
 
 STEP_SCHEMA = vol.Schema(
@@ -49,9 +49,11 @@ class OupesMega2ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 await _validate(self.hass, user_input)
-            except ValueError as e:
-                errors["base"] = str(e)
-            except Exception:
+            except DeviceAuthenticationError:
+                errors["base"] = "invalid_auth"
+            except ValueError:
+                errors["base"] = "invalid_response"
+            except OSError:
                 errors["base"] = "cannot_connect"
             else:
                 await self.async_set_unique_id(user_input[CONF_DEVICE_ID])

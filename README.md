@@ -19,6 +19,10 @@ This integration currently supports the **OUPES Mega 2** only.
 
 ## Installation
 
+In HACS, add this repository as a custom repository in the Integration
+category, install **OUPES Mega 2**, and restart Home Assistant. You can
+also install manually:
+
 1. Copy `custom_components/oupes_mega2` into your Home Assistant `custom_components` directory.
 2. Restart Home Assistant.
 3. Add the integration from the Home Assistant UI.
@@ -131,3 +135,14 @@ Each device needs its own IP address, device ID, and device key.
 
 - Source: <https://github.com/ryanbytes/ha-oupes-mega2>
 - Issues: <https://github.com/ryanbytes/ha-oupes-mega2/issues>
+
+## Availability and energy totals
+
+A failed or incomplete power reading marks the entities unavailable instead of
+substituting zero watts or guessing switch states. In automations, check that
+the sensor has a value before comparing watts; do not convert an unavailable
+state to zero. A complete poll restores normal availability.
+
+Energy sensors restore their saved totals at startup and do not estimate usage
+across a failed poll or a long gap. Existing Mega 2 entity IDs and energy
+definitions are unchanged.
