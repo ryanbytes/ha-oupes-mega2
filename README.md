@@ -146,3 +146,7 @@ state to zero. A complete poll restores normal availability.
 Energy sensors restore their saved totals at startup and do not estimate usage
 across a failed poll or a long gap. Existing Mega 2 entity IDs and energy
 definitions are unchanged.
+
+## Changelog and credits
+
+See the [changelog](CHANGELOG.md) for release notes and credit for the changes reviewed from [czielin’s OUPES fork](https://github.com/czielin/ha-oupes).
